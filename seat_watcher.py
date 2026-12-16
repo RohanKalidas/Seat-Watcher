@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
-"""Emails you when a seat opens in a watched UMD section. macOS, no installs needed.
+"""Opens a GitHub issue that tags you when a seat opens in a watched UMD section.
 
-  python3 seat_watcher.py --setup    save your email + Gmail app password, send a test
-  python3 seat_watcher.py --once     print current seats, send nothing
-  caffeinate -i python3 seat_watcher.py    watch until you press Control-C
+GitHub Actions runs this on a schedule (.github/workflows/seat-watcher.yml).
+An open issue means the seat is open now. It closes itself once the section fills.
+
+To print the current seats on your own computer: python3 seat_watcher.py --once
 """
 import json
 import os
-import random
-import smtplib
-import ssl
-import subprocess
 import sys
 import time
 import urllib.request
-from email.message import EmailMessage
 from html.parser import HTMLParser
-from pathlib import Path
 
 # ---------- what to watch ----------
 TERM = "202701"  # Spring 2027
@@ -25,13 +20,12 @@ WATCH = {
     "CMSC330": "Anwar Mamat",
     "STAT401": "Archana Khurana",
 }
-CHECK_EVERY = 120        # seconds between checks
-WARN_AFTER_FAILS = 15    # failed checks in a row before emailing you (~30 min)
+CHECKS_PER_RUN = 4        # checks each time GitHub starts the job
+SECONDS_BETWEEN = 60
 # -----------------------------------
 
 URL = "https://app.testudo.umd.edu/soc/{term}/sections?courseIds={course}"
-CONFIG = Path.home() / ".seat_watcher.json"
-KEYCHAIN = "umd-seat-watcher"
+BOT = "github-actions[bot]"
 
 
 class SectionParser(HTMLParser):
@@ -96,20 +90,12 @@ def parse(html):
     ]
 
 
-def tls():
-    context = ssl.create_default_context()
-    # Some Mac Python installs ship without certificates; use the system's.
-    if not context.cert_store_stats()["x509_ca"] and os.path.exists("/etc/ssl/cert.pem"):
-        context.load_verify_locations("/etc/ssl/cert.pem")
-    return context
-
-
 def fetch(course):
     request = urllib.request.Request(
         URL.format(term=TERM, course=course),
         headers={"User-Agent": "Mozilla/5.0 (personal seat watcher)"},
     )
-    with urllib.request.urlopen(request, timeout=30, context=tls()) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         return response.read().decode("utf-8", "replace")
 
 
@@ -124,94 +110,105 @@ def check(course, instructor):
     return found
 
 
-def send_email(config, subject, body):
-    password = subprocess.run(
-        ["security", "find-generic-password", "-s", KEYCHAIN, "-a", config["from"], "-w"],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip().replace(" ", "")
-    message = EmailMessage()
-    message["From"], message["To"], message["Subject"] = config["from"], config["to"], subject
-    message.set_content(body)
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30, context=tls()) as server:
-        server.login(config["from"], password)
-        server.send_message(message)
-
-
-def setup():
-    sender = input("Gmail address to send from: ").strip()
-    to = input(f"Email address to alert [{sender}]: ").strip() or sender
-    print("Paste your 16-character Gmail app password when asked (nothing shows as you type).")
-    subprocess.run(
-        ["security", "add-generic-password", "-U", "-s", KEYCHAIN, "-a", sender, "-w"],
-        check=True,
+def github(method, path, data=None):
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{os.environ['GITHUB_REPOSITORY']}{path}",
+        method=method,
+        data=json.dumps(data).encode() if data is not None else None,
+        headers={
+            "Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+        },
     )
-    config = {"from": sender, "to": to}
-    send_email(config, "Seat watcher test", "It works. You'll get an email like this when a seat opens.")
-    CONFIG.write_text(json.dumps(config))
-    print(f"Test email sent to {to}.")
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def open_issue(issues, title, body):
+    owner = os.environ["GITHUB_REPOSITORY_OWNER"]
+    issue = github("POST", "/issues", {"title": title, "body": f"@{owner} {body}"})
+    issues[title] = issue["number"]
+    log(f"ALERT: {title}")
+
+
+def close_issue(issues, title):
+    github("PATCH", f"/issues/{issues[title]}", {"state": "closed"})
+    del issues[title]
+    log(f"closed: {title}")
+
+
+def seat_title(course, section_id, instructor):
+    return f"SEAT OPEN: {course} {section_id} ({instructor})"
+
+
+def error_title(course):
+    return f"Seat watcher can't check {course}"
 
 
 def log(text):
-    print(time.strftime("%b %d %H:%M:%S"), text, flush=True)
+    print(time.strftime("%H:%M:%S"), text, flush=True)
 
 
-def run_check(config, was_open, fails):
-    """One pass over all courses. Emails only when a section goes from full to open."""
+def check_all(issues, errors):
+    """One pass over every course. Returns nothing; updates issues and errors."""
     for course, instructor in WATCH.items():
         try:
             sections = check(course, instructor)
         except Exception as error:
-            fails[course] = fails.get(course, 0) + 1
+            errors.setdefault(course, []).append(str(error))
             log(f"{course}: check failed ({error})")
-            if fails[course] == WARN_AFTER_FAILS:
-                try:
-                    send_email(config, f"Seat watcher can't check {course}",
-                               f"{fails[course]} checks in a row failed. Last error: {error}")
-                except Exception as mail_error:
-                    log(f"couldn't send warning email ({mail_error})")
             continue
-        fails[course] = 0
         log(f"{course}: " + ", ".join(f"{s['id']}={s['open']}" for s in sections))
-
-        open_now = [s for s in sections if s["open"] > 0]
-        new = [s for s in open_now if (course, s["id"]) not in was_open]
-        if new:
-            subject = f"SEAT OPEN: {course} " + ", ".join(f"{s['id']} ({s['open']})" for s in new)
-            lines = [f"{course} with {instructor}", ""]
-            for s in new:
-                note = f", {s['waitlist']} on waitlist" if s["waitlist"] else ""
-                lines.append(f"Section {s['id']}: {s['open']} open{note}")
-            lines += ["", "Register: https://app.testudo.umd.edu"]
-            try:
-                send_email(config, subject, "\n".join(lines))
-                log("EMAILED: " + subject)
-            except Exception as error:
-                log(f"SEAT OPEN but email failed, will retry ({error}): {subject}")
-                continue  # not marked as alerted, so the next check tries again
-        was_open.difference_update({key for key in was_open if key[0] == course})
-        was_open.update((course, s["id"]) for s in open_now)
+        try:
+            for s in sections:
+                title = seat_title(course, s["id"], instructor)
+                if s["open"] > 0 and title not in issues:
+                    waiting = f" {s['waitlist']} on the waitlist." if s["waitlist"] else ""
+                    open_issue(issues, title,
+                               f"{course} section {s['id']} with {instructor} has "
+                               f"{s['open']} open.{waiting}\n\n"
+                               "Register: https://app.testudo.umd.edu")
+                elif s["open"] == 0 and title in issues:
+                    close_issue(issues, title)
+            if error_title(course) in issues:
+                close_issue(issues, error_title(course))
+        except Exception as error:
+            log(f"{course}: GitHub issue update failed, will retry ({error})")
 
 
 def main():
-    if "--setup" in sys.argv:
-        return setup()
     if "--once" in sys.argv:
         for course, instructor in WATCH.items():
             for s in check(course, instructor):
                 print(f"{course} {s['id']}  {s['instructor']}: {s['open']} open")
         return
-    if not CONFIG.exists():
-        sys.exit("Run this first: python3 seat_watcher.py --setup")
-    config = json.loads(CONFIG.read_text())
-    was_open, fails = set(), {}
-    log(f"Watching. Alerts go to {config['to']}. Press Control-C to stop.")
-    while True:
-        run_check(config, was_open, fails)
-        time.sleep(CHECK_EVERY + random.uniform(0, 15))
+
+    if os.environ.get("SEND_TEST") == "true":
+        open_issue({}, "Seat watcher test",
+                   "it works. You'll get one like this when a seat opens. "
+                   "You can close this issue.")
+
+    # Only trust issues this watcher made, since anyone can post on a public repo.
+    issues = {
+        i["title"]: i["number"]
+        for i in github("GET", "/issues?state=open&per_page=100")
+        if i["user"]["login"] == BOT
+    }
+    errors = {}
+    for n in range(CHECKS_PER_RUN):
+        if n:
+            time.sleep(SECONDS_BETWEEN)
+        check_all(issues, errors)
+
+    # Report a course only if every check in this run failed.
+    for course, messages in errors.items():
+        if len(messages) == CHECKS_PER_RUN and error_title(course) not in issues:
+            open_issue(issues, error_title(course),
+                       f"every check failed this run, so seats in {course} aren't being "
+                       f"watched right now. Last error: {messages[-1]}\n\n"
+                       "This closes itself when checks work again.")
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except KeyboardInterrupt:
-        print("\nStopped.")
+    main()

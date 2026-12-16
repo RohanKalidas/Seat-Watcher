@@ -1,0 +1,29 @@
+name: Seat watcher
+
+on:
+  schedule:
+    - cron: "2-59/5 * * * *"   # every 5 minutes, offset from the busy top of the hour
+  workflow_dispatch:
+    inputs:
+      send_test:
+        description: Send me a test alert
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: seat-watcher
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - run: python3 seat_watcher.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SEND_TEST: ${{ inputs.send_test }}
